@@ -60,11 +60,16 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        _closed = true;
+        _watcher?.Dispose();
+        _watcher = null;
+        _pendingLoad?.Cancel();
         SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
         _pageLoadCts?.Cancel();
         _pageLoadCts?.Dispose();
         _detailTimer.Stop();
         _document?.Dispose();
+        _fileService.Release(_currentFile);
     }
 
     private void MainWindow_SourceInitialized(object? sender, EventArgs e)
@@ -99,87 +104,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task OpenPathAsync(string path)
-    {
-        try
-        {
-            SetStatus("読み込み中...");
-            IsEnabled = false;
-
-            if (!DataClasysFileService.IsTiffExtension(path))
-            {
-                throw new InvalidOperationException("TIFFファイルを選択してください。");
-            }
-
-            _pageLoadCts?.Cancel();
-            _pageLoadCts?.Dispose();
-            _pageLoadCts = null;
-
-            var prepared = new PreparedTiffFile(Path.GetFullPath(path), Path.GetFullPath(path), false, "平文TIFF");
-            TiffDocument? document = null;
-            Exception? plainOpenException = null;
-            try
-            {
-                SetStatus("通常TIFFとして読み込み中...");
-                document = await Task.Run(() => new TiffDocument(prepared.DisplayPath));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or FileFormatException)
-            {
-                plainOpenException = ex;
-            }
-
-            if (document is null)
-            {
-                SetStatus("DataClasys復号を試行中...");
-                prepared = await _fileService.PrepareAsync(
-                    path,
-                    skipPlainTiffProbe: true,
-                    progressCallback: message => Dispatcher.Invoke(() => SetStatus(message)));
-                try
-                {
-                    document = await Task.Run(() => new TiffDocument(prepared.DisplayPath));
-                }
-                catch (Exception ex) when (plainOpenException is not null)
-                {
-                    throw new InvalidOperationException(
-                        $"通常TIFFとしてもDataClasys復号後としても読み込めませんでした。通常読み込みエラー: {plainOpenException.Message} / 復号後読み込みエラー: {ex.Message}",
-                        ex);
-                }
-            }
-
-            if (document.PageCount == 0)
-            {
-                throw new InvalidOperationException("表示できるページがありません。");
-            }
-
-            var oldDocument = _document;
-            _currentFile = prepared;
-            _document = document;
-            oldDocument?.Dispose();
-            _pageIndex = 0;
-            _rotation = 0;
-            _fitToWindow = true;
-            ImageRotateTransform.Angle = 0;
-            RefreshFolderList(prepared.OriginalPath);
-
-            Title = $"{Path.GetFileName(prepared.OriginalPath)} - Tiff Light Viewer";
-            TitleText.Text = prepared.OriginalPath;
-            EmptyText.Visibility = Visibility.Collapsed;
-            SetStatus($"{prepared.Mode}: {prepared.OriginalPath}");
-            await ShowCurrentPageAsync();
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, ex.Message, "読み込みエラー", MessageBoxButton.OK, MessageBoxImage.Error);
-            SetStatus("読み込みに失敗しました");
-        }
-        finally
-        {
-            IsEnabled = true;
-            Focus();
-        }
-    }
-
     private async Task ShowCurrentPageAsync()
     {
         _detailTimer.Stop();
@@ -208,22 +132,36 @@ public partial class MainWindow : Window
                 return;
             }
 
-            _currentPage = page;
-            _displayedPageToken = token;
-            _detail = null;
-            ViewerImage.Source = page.Bitmap;
-            var pageCount = _document.PageCount;
-            PageText.Text = $"{_pageIndex + 1} / {pageCount}";
-            PreviousPageButton.IsEnabled = _pageIndex > 0;
-            NextPageButton.IsEnabled = _pageIndex + 1 < pageCount;
-            PageNavigation.Visibility = pageCount > 1 ? Visibility.Visible : Visibility.Collapsed;
-            ApplyZoom();
-            UpdatePanCursor();
-            SetStatus($"{_currentFile?.Mode}: {_currentFile?.OriginalPath}");
+            DisplayPage(page, token);
         }
-        catch (OperationCanceledException)
+        catch (Exception) when (token.IsCancellationRequested)
         {
         }
+        catch (Exception)
+        {
+            // The original path can disappear or shrink during an external save.
+            _pageIndex = _displayedPageIndex;
+            SetStatus("ページを読み込めませんでした。");
+        }
+    }
+
+    private int _displayedPageIndex;
+
+    private void DisplayPage(TiffPage page, CancellationToken token)
+    {
+        _displayedPageIndex = _pageIndex;
+        _currentPage = page;
+        _displayedPageToken = token;
+        _detail = null;
+        ViewerImage.Source = page.Bitmap;
+        var pageCount = _document!.PageCount;
+        PageText.Text = $"{_pageIndex + 1} / {pageCount}";
+        PreviousPageButton.IsEnabled = _pageIndex > 0;
+        NextPageButton.IsEnabled = _pageIndex + 1 < pageCount;
+        PageNavigation.Visibility = pageCount > 1 ? Visibility.Visible : Visibility.Collapsed;
+        ApplyZoom();
+        UpdatePanCursor();
+        SetStatus($"{_currentFile?.Mode}: {_currentFile?.OriginalPath}");
     }
 
     private void RefreshFolderList(string path)
@@ -295,8 +233,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_plainSourceChanged && _pendingLoad is null && _currentFile is { } current)
+            _ = ReloadAsync(current);
+
         _pageIndex = next;
-        await ShowCurrentPageAsync();
+        // A plain document reads uncached pages from the path that is being replaced.
+        // Let the pending candidate serve the request instead of mixing generations.
+        if (!_plainSourceChanged)
+            await ShowCurrentPageAsync();
     }
 
     private void ZoomOut_Click(object sender, RoutedEventArgs e)

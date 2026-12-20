@@ -10,14 +10,17 @@ public sealed class DataClasysFileService : IDisposable
     private const string DefaultClsuClientPath = @"C:\Program Files\DataClasys\UserClient\CLSUClient.exe";
     private static readonly TimeSpan DecryptReadyTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan DecryptReadyPollInterval = TimeSpan.FromMilliseconds(500);
-    private readonly Dictionary<string, PreparedTiffFile> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<string, CancellationToken, Task> _decrypt;
     private readonly string _sessionRoot;
     private bool _disposed;
 
-    public DataClasysFileService()
+    public DataClasysFileService() : this(DecryptAsync) { }
+
+    internal DataClasysFileService(Func<string, CancellationToken, Task> decrypt)
     {
+        _decrypt = decrypt;
         var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        _sessionRoot = Path.Combine(root, "TiffLightViewer", "Workspaces", DateTime.Now.ToString("yyyyMMdd_HHmmss_ffff"));
+        _sessionRoot = Path.Combine(root, "TiffLightViewer", "Workspaces", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_sessionRoot);
     }
 
@@ -40,39 +43,55 @@ public sealed class DataClasysFileService : IDisposable
             throw new FileNotFoundException("ファイルが見つかりません。", fullPath);
         }
 
-        if (_cache.TryGetValue(fullPath, out var cached) && File.Exists(cached.DisplayPath))
-        {
-            return cached;
-        }
-
         if (!skipPlainTiffProbe && CanReadAsTiff(fullPath))
         {
-            var plain = new PreparedTiffFile(fullPath, fullPath, false, "平文TIFF");
-            _cache[fullPath] = plain;
-            return plain;
+            return new PreparedTiffFile(fullPath, fullPath, false, "平文TIFF");
         }
 
-        if (!File.Exists(DefaultClsuClientPath))
+        if (_decrypt == DecryptAsync && !File.Exists(DefaultClsuClientPath))
         {
-            throw new InvalidOperationException(
-                "TIFFヘッダを確認できず、DataClasysクライアントも見つかりませんでした。");
+            throw new InvalidOperationException("TIFFヘッダを確認できず、DataClasysクライアントも見つかりませんでした。");
         }
 
+        // A path may now refer to entirely different content. Each document owns its copy.
         var workDir = Path.Combine(_sessionRoot, Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(workDir);
-        var workPath = Path.Combine(workDir, Path.GetFileName(fullPath));
-        progressCallback?.Invoke("DataClasys復号用にローカルコピー中...");
-        File.Copy(fullPath, workPath, true);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(workDir);
+            var workPath = Path.Combine(workDir, Path.GetFileName(fullPath));
+            progressCallback?.Invoke("DataClasys復号用にローカルコピー中...");
+            using (var source = File.Open(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var target = File.Open(workPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
+            }
 
-        progressCallback?.Invoke("DataClasys復号コマンドを実行中...");
-        await DecryptAsync(workPath, cancellationToken).ConfigureAwait(false);
-        progressCallback?.Invoke("DataClasys復号完了待機中...");
-        var displayPath = await WaitUntilPlainTiffReadyAsync(workDir, workPath, progressCallback, cancellationToken)
-            .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            progressCallback?.Invoke("DataClasys復号コマンドを実行中...");
+            await _decrypt(workPath, cancellationToken).ConfigureAwait(false);
+            progressCallback?.Invoke("DataClasys復号完了待機中...");
+            var displayPath = await WaitUntilPlainTiffReadyAsync(workDir, workPath, progressCallback, cancellationToken)
+                .ConfigureAwait(false);
+            return new PreparedTiffFile(fullPath, displayPath, true, "DataClasys復号済み");
+        }
+        catch
+        {
+            DeleteWorkspace(workDir);
+            throw;
+        }
+    }
 
-        var decrypted = new PreparedTiffFile(fullPath, displayPath, true, "DataClasys復号済み");
-        _cache[fullPath] = decrypted;
-        return decrypted;
+    internal void Release(PreparedTiffFile? file)
+    {
+        if (file is { IsDecrypted: true })
+        {
+            var directory = Path.GetDirectoryName(file.DisplayPath)!;
+            if (Path.GetDirectoryName(directory) == _sessionRoot)
+            {
+                DeleteWorkspace(directory);
+            }
+        }
     }
 
     public static bool IsTiffExtension(string path)
@@ -181,16 +200,18 @@ public sealed class DataClasysFileService : IDisposable
         {
             await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             try
             {
                 process.Kill(true);
+                await process.WaitForExitAsync().ConfigureAwait(false);
             }
             catch (InvalidOperationException)
             {
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             throw new TimeoutException("DataClasys復号がタイムアウトしました。");
         }
 
@@ -301,13 +322,16 @@ public sealed class DataClasysFileService : IDisposable
         }
 
         _disposed = true;
-        _cache.Clear();
+        DeleteWorkspace(_sessionRoot);
+    }
 
+    private static void DeleteWorkspace(string directory)
+    {
         try
         {
-            if (Directory.Exists(_sessionRoot))
+            if (Directory.Exists(directory))
             {
-                Directory.Delete(_sessionRoot, true);
+                Directory.Delete(directory, true);
             }
         }
         catch (IOException)

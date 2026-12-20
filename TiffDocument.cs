@@ -99,7 +99,7 @@ public sealed class TiffDocument : IDisposable
                 return CreateMagickBitmap(image);
             }
 
-            using var stream = File.Open(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var stream = OpenRead(_path);
             var frame = CreateWpfDecoder(stream).Frames[pageIndex];
             BitmapSource source = new CroppedBitmap(frame, region);
             if (scale < 1)
@@ -126,9 +126,12 @@ public sealed class TiffDocument : IDisposable
         }
     }
 
+    private static FileStream OpenRead(string path) =>
+        File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
     private static int ReadWpfPageCount(string path)
     {
-        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var stream = OpenRead(path);
         var decoder = new TiffBitmapDecoder(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
         return decoder.Frames.Count;
     }
@@ -136,7 +139,8 @@ public sealed class TiffDocument : IDisposable
     private static int ReadMagickPageCount(string path)
     {
         using var images = new MagickImageCollection();
-        images.Ping(path);
+        using var stream = OpenRead(path);
+        images.Ping(stream);
         return images.Count;
     }
 
@@ -145,7 +149,7 @@ public sealed class TiffDocument : IDisposable
 
     private TiffPage LoadWpfPage(int pageIndex)
     {
-        using var stream = File.Open(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var stream = OpenRead(_path);
         var decoder = new TiffBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var frame = decoder.Frames[pageIndex];
         var originalWidth = frame.PixelWidth;
@@ -171,8 +175,11 @@ public sealed class TiffDocument : IDisposable
         return new TiffPage(CreateMagickBitmap(image), originalWidth, originalHeight);
     }
 
-    private MagickImageCollection ReadMagickPage(int pageIndex) =>
-        new(_path, new MagickReadSettings { FrameIndex = (uint)pageIndex, FrameCount = 1 });
+    private MagickImageCollection ReadMagickPage(int pageIndex)
+    {
+        using var stream = OpenRead(_path);
+        return new(stream, new MagickReadSettings { FrameIndex = (uint)pageIndex, FrameCount = 1 });
+    }
 
     private static BitmapSource CreateMagickBitmap(IMagickImage<byte> image)
     {
