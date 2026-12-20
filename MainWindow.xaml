@@ -13,7 +13,8 @@
         DragOver="Window_DragOver"
         Drop="Window_Drop"
         KeyDown="Window_KeyDown"
-        SizeChanged="Window_SizeChanged">
+        SizeChanged="Window_SizeChanged"
+        DpiChanged="Window_DpiChanged">
     <Window.Resources>
         <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#EAF1F8" />
         <SolidColorBrush x:Key="ChromeBackgroundBrush" Color="#DCEAF7" />
@@ -22,29 +23,69 @@
         <SolidColorBrush x:Key="ToolbarButtonBrush" Color="#F8FBFF" />
         <SolidColorBrush x:Key="ToolbarButtonPrimaryBrush" Color="#DCEEFF" />
         <SolidColorBrush x:Key="ToolbarButtonBorderBrush" Color="#8CAFD1" />
+        <SolidColorBrush x:Key="ButtonHoverBrush" Color="#E8F3FD" />
+        <SolidColorBrush x:Key="ButtonPressedBrush" Color="#D1E7F9" />
+        <SolidColorBrush x:Key="ButtonDisabledBrush" Color="#ECF1F6" />
         <SolidColorBrush x:Key="TextBrush" Color="#24394A" />
         <SolidColorBrush x:Key="MutedTextBrush" Color="#64788A" />
         <SolidColorBrush x:Key="SeparatorBrush" Color="#CCD8E3" />
 
-        <Style x:Key="MenuButtonStyle" TargetType="Button">
+        <Style x:Key="ThemedButtonStyle" TargetType="Button">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonChrome"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter x:Name="ButtonContent"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              RecognizesAccessKey="True" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ButtonChrome" Property="Background" Value="{DynamicResource ButtonHoverBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="ButtonChrome" Property="BorderBrush" Value="{DynamicResource MutedTextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="ButtonChrome" Property="Background" Value="{DynamicResource ButtonPressedBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ButtonChrome" Property="Background" Value="{DynamicResource ButtonDisabledBrush}" />
+                                <Setter TargetName="ButtonChrome" Property="BorderBrush" Value="{DynamicResource ChromeBorderBrush}" />
+                                <Setter TargetName="ButtonContent" Property="Opacity" Value="0.55" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="MenuButtonStyle" TargetType="Button" BasedOn="{StaticResource ThemedButtonStyle}">
             <Setter Property="Height" Value="24" />
             <Setter Property="MinWidth" Value="58" />
             <Setter Property="Margin" Value="0,0,4,0" />
             <Setter Property="Padding" Value="8,0" />
             <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
             <Setter Property="BorderBrush" Value="Transparent" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="FontSize" Value="12" />
         </Style>
 
-        <Style x:Key="ViewerToolButtonStyle" TargetType="Button">
+        <Style x:Key="ViewerToolButtonStyle" TargetType="Button" BasedOn="{StaticResource ThemedButtonStyle}">
             <Setter Property="Width" Value="34" />
             <Setter Property="Height" Value="26" />
             <Setter Property="Margin" Value="1" />
             <Setter Property="Padding" Value="0" />
             <Setter Property="Background" Value="{DynamicResource ToolbarButtonBrush}" />
-            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource ToolbarButtonBorderBrush}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="FontSize" Value="14" />
@@ -68,6 +109,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="28" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="50" />
             <RowDefinition Height="24" />
         </Grid.RowDefinitions>
@@ -97,11 +139,15 @@
                       VerticalScrollBarVisibility="Hidden"
                       PanningMode="None"
                       PreviewMouseWheel="ImageScrollViewer_PreviewMouseWheel"
+                      PreviewMouseDown="ImageScrollViewer_PreviewMouseDown"
                       PreviewMouseLeftButtonDown="ImageScrollViewer_MouseLeftButtonDown"
                       PreviewMouseLeftButtonUp="ImageScrollViewer_MouseLeftButtonUp"
                       PreviewMouseMove="ImageScrollViewer_MouseMove"
                       MouseLeave="ImageScrollViewer_MouseLeave"
-                      SizeChanged="ImageScrollViewer_SizeChanged">
+                      SizeChanged="ImageScrollViewer_SizeChanged"
+                      ScrollChanged="ImageScrollViewer_ScrollChanged"
+                      UseLayoutRounding="True"
+                      SnapsToDevicePixels="True">
             <Grid x:Name="ImageHost"
                   MinWidth="{Binding ElementName=ImageScrollViewer, Path=ViewportWidth}"
                   MinHeight="{Binding ElementName=ImageScrollViewer, Path=ViewportHeight}">
@@ -124,6 +170,23 @@
         </ScrollViewer>
 
         <Border Grid.Row="2"
+                x:Name="PageNavigation"
+                Visibility="Collapsed"
+                Background="{DynamicResource ChromeBackgroundBrush}"
+                BorderBrush="{DynamicResource ChromeBorderBrush}"
+                BorderThickness="0,1,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                <Button x:Name="PreviousPageButton" Content="‹" Click="PreviousPage_Click"
+                        Style="{StaticResource ViewerToolButtonStyle}"
+                        AutomationProperties.Name="前のページ" ToolTip="前のページ (PageUp)" />
+                <TextBlock x:Name="PageText" MinWidth="58" Margin="4,0" TextAlignment="Center" FontSize="12" />
+                <Button x:Name="NextPageButton" Content="›" Click="NextPage_Click"
+                        Style="{StaticResource ViewerToolButtonStyle}"
+                        AutomationProperties.Name="次のページ" ToolTip="次のページ (PageDown)" />
+            </StackPanel>
+        </Border>
+
+        <Border Grid.Row="3"
                 Background="{DynamicResource WindowBackgroundBrush}"
                 BorderBrush="{DynamicResource ChromeBorderBrush}"
                 BorderThickness="0,1,0,0">
@@ -140,23 +203,24 @@
                     <TextBlock x:Name="ZoomText" Width="48" Text="-" TextAlignment="Center" FontSize="12" />
                     <Button Content="+" Click="ZoomIn_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="拡大" />
                     <Rectangle Width="1" Height="20" Fill="{DynamicResource SeparatorBrush}" Margin="5,0" />
-                    <Button Click="PreviousFile_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="前のTIFF">
+                    <Button x:Name="PreviousFileButton" Click="PreviousFile_Click" IsEnabled="False"
+                            Style="{StaticResource ViewerToolButtonStyle}"
+                            AutomationProperties.Name="前のTIFF" ToolTip="前のTIFF (←)">
                         <Grid Width="18" Height="16">
                             <Rectangle Width="2" Height="14" HorizontalAlignment="Left" Fill="{DynamicResource TextBrush}" />
                             <Path Data="M 15,2 L 5,8 L 15,14 Z" Fill="{DynamicResource TextBrush}" />
                         </Grid>
                     </Button>
-                    <Button Content="□" Click="FitToggle_Click" Style="{StaticResource PrimaryToolButtonStyle}" ToolTip="ウィンドウに合わせる / 実寸" />
-                    <Button Click="NextFile_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="次のTIFF">
+                    <Button Content="□" Click="Fit_Click" Style="{StaticResource PrimaryToolButtonStyle}"
+                            AutomationProperties.Name="ウィンドウに合わせる" ToolTip="ウィンドウに合わせる" />
+                    <Button x:Name="NextFileButton" Click="NextFile_Click" IsEnabled="False"
+                            Style="{StaticResource ViewerToolButtonStyle}"
+                            AutomationProperties.Name="次のTIFF" ToolTip="次のTIFF (→)">
                         <Grid Width="18" Height="16">
                             <Path Data="M 3,2 L 13,8 L 3,14 Z" Fill="{DynamicResource TextBrush}" />
                             <Rectangle Width="2" Height="14" HorizontalAlignment="Right" Fill="{DynamicResource TextBrush}" />
                         </Grid>
                     </Button>
-                    <Rectangle Width="1" Height="20" Fill="{DynamicResource SeparatorBrush}" Margin="5,0" />
-                    <Button Content="‹" Click="PreviousPage_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="前のページ" />
-                    <TextBlock x:Name="PageText" Width="58" Text="-" TextAlignment="Center" FontSize="12" />
-                    <Button Content="›" Click="NextPage_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="次のページ" />
                     <Rectangle Width="1" Height="20" Fill="{DynamicResource SeparatorBrush}" Margin="5,0" />
                     <Button Content="↺" Click="RotateLeft_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="左へ90度回転" />
                     <Button Content="↻" Click="RotateRight_Click" Style="{StaticResource ViewerToolButtonStyle}" ToolTip="右へ90度回転" />
@@ -165,7 +229,7 @@
             </Border>
         </Border>
 
-        <Border Grid.Row="3"
+        <Border Grid.Row="4"
                 Background="{DynamicResource ToolbarBackgroundBrush}"
                 BorderBrush="{DynamicResource ChromeBorderBrush}"
                 BorderThickness="0,1,0,0">

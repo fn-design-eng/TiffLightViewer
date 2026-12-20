@@ -1,4 +1,5 @@
 using System.IO;
+using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ImageMagick;
@@ -70,8 +71,44 @@ public sealed class TiffDocument : IDisposable
                 TrimCache(pageIndex);
             }
 
-            _ = Task.Run(() => PreloadNeighbors(pageIndex), CancellationToken.None);
+            _ = Task.Run(() => PreloadNeighbors(pageIndex, cancellationToken), cancellationToken);
             return page;
+        }, cancellationToken);
+    }
+
+    public Task<BitmapSource> LoadDetailAsync(
+        int pageIndex, Int32Rect region, double scale, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_backend == TiffDecoderBackend.Magick)
+            {
+                using var images = ReadMagickPage(pageIndex);
+                using var image = images[0];
+                image.ResetPage();
+                image.Crop(new MagickGeometry(region.X, region.Y, (uint)region.Width, (uint)region.Height));
+                image.ResetPage();
+                if (scale < 1)
+                {
+                    ResizeMagickImage(image, scale);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                return CreateMagickBitmap(image);
+            }
+
+            using var stream = File.Open(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var frame = CreateWpfDecoder(stream).Frames[pageIndex];
+            BitmapSource source = new CroppedBitmap(frame, region);
+            if (scale < 1)
+            {
+                source = ScaleWpfBitmap(source, scale);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return CacheWpfBitmap(source);
         }, cancellationToken);
     }
 
@@ -98,9 +135,13 @@ public sealed class TiffDocument : IDisposable
 
     private static int ReadMagickPageCount(string path)
     {
-        using var images = new MagickImageCollection(path);
+        using var images = new MagickImageCollection();
+        images.Ping(path);
         return images.Count;
     }
+
+    private static TiffBitmapDecoder CreateWpfDecoder(Stream stream) =>
+        new(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.None);
 
     private TiffPage LoadWpfPage(int pageIndex)
     {
@@ -109,19 +150,32 @@ public sealed class TiffDocument : IDisposable
         var frame = decoder.Frames[pageIndex];
         var originalWidth = frame.PixelWidth;
         var originalHeight = frame.PixelHeight;
-        var source = DownscaleIfHuge(frame);
+        var scale = GetPreviewScale(originalWidth, originalHeight);
+        var source = scale < 1 ? ScaleWpfBitmap(frame, scale) : frame;
         source.Freeze();
         return new TiffPage(source, originalWidth, originalHeight);
     }
 
     private TiffPage LoadMagickPage(int pageIndex)
     {
-        using var images = new MagickImageCollection(_path);
-        using var image = images[pageIndex];
+        using var images = ReadMagickPage(pageIndex);
+        using var image = images[0];
         var originalWidth = (int)Math.Min(int.MaxValue, image.Width);
         var originalHeight = (int)Math.Min(int.MaxValue, image.Height);
-        DownscaleIfHuge(image);
+        var scale = GetPreviewScale(originalWidth, originalHeight);
+        if (scale < 1)
+        {
+            ResizeMagickImage(image, scale);
+        }
 
+        return new TiffPage(CreateMagickBitmap(image), originalWidth, originalHeight);
+    }
+
+    private MagickImageCollection ReadMagickPage(int pageIndex) =>
+        new(_path, new MagickReadSettings { FrameIndex = (uint)pageIndex, FrameCount = 1 });
+
+    private static BitmapSource CreateMagickBitmap(IMagickImage<byte> image)
+    {
         var bytes = image.ToByteArray(MagickFormat.Png);
         using var stream = new MemoryStream(bytes);
         var bitmap = new BitmapImage();
@@ -131,41 +185,40 @@ public sealed class TiffDocument : IDisposable
         bitmap.EndInit();
         bitmap.Freeze();
 
-        return new TiffPage(bitmap, originalWidth, originalHeight);
+        return bitmap;
     }
 
-    private static BitmapSource DownscaleIfHuge(BitmapSource source)
+    private static BitmapSource CacheWpfBitmap(BitmapSource source)
     {
-        var pixelCount = source.PixelWidth * (long)source.PixelHeight;
-        if (pixelCount <= MaxPreviewPixels)
-        {
-            return source;
-        }
-
-        var scale = Math.Sqrt(MaxPreviewPixels / (double)pixelCount);
-        var transformed = new TransformedBitmap(source, new ScaleTransform(scale, scale));
-        transformed.Freeze();
-        return transformed;
+        var bitmap = new CachedBitmap(source, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        bitmap.Freeze();
+        return bitmap;
     }
 
-    private static void DownscaleIfHuge(IMagickImage<byte> image)
-    {
-        var pixelCount = image.Width * (long)image.Height;
-        if (pixelCount <= MaxPreviewPixels)
-        {
-            return;
-        }
+    private static double GetPreviewScale(int width, int height) =>
+        Math.Min(1, Math.Sqrt(MaxPreviewPixels / (double)((long)width * height)));
 
-        var scale = Math.Sqrt(MaxPreviewPixels / (double)pixelCount);
+    private static BitmapSource ScaleWpfBitmap(BitmapSource source, double scale) =>
+        new TransformedBitmap(source, new ScaleTransform(
+            Math.Max(scale, 1.0 / source.PixelWidth),
+            Math.Max(scale, 1.0 / source.PixelHeight)));
+
+    private static void ResizeMagickImage(IMagickImage<byte> image, double scale)
+    {
         var width = Math.Max(1, (uint)Math.Round(image.Width * scale));
         var height = Math.Max(1, (uint)Math.Round(image.Height * scale));
-        image.Resize(width, height);
+        image.Resize(new MagickGeometry(width, height) { IgnoreAspectRatio = true });
     }
 
-    private void PreloadNeighbors(int centerPageIndex)
+    private void PreloadNeighbors(int centerPageIndex, CancellationToken cancellationToken)
     {
         for (var pageIndex = centerPageIndex - CacheRadius; pageIndex <= centerPageIndex + CacheRadius; pageIndex++)
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             if (pageIndex < 0 || pageIndex >= PageCount || pageIndex == centerPageIndex)
             {
                 continue;
@@ -186,6 +239,11 @@ public sealed class TiffDocument : IDisposable
                     : LoadWpfPage(pageIndex);
                 lock (_cacheLock)
                 {
+                    if (_disposed || cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
                     _cache.TryAdd(pageIndex, page);
                     TrimCache(centerPageIndex);
                 }

@@ -28,7 +28,7 @@ public partial class MainWindow : Window
     private double _zoom = 1.0;
     private double _fitZoom = 1.0;
     private bool _fitToWindow = true;
-    private bool _fitRefreshQueued;
+    private bool _layoutRefreshQueued;
     private bool _isPanning;
     private Point _panStart;
     private double _panStartHorizontalOffset;
@@ -39,6 +39,7 @@ public partial class MainWindow : Window
         _fileService = fileService;
         _initialPath = initialPath;
         InitializeComponent();
+        _detailTimer.Tick += DetailTimer_Tick;
         var version = typeof(MainWindow).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
         VersionText.Text = $"v{version}";
         SourceInitialized += MainWindow_SourceInitialized;
@@ -62,6 +63,7 @@ public partial class MainWindow : Window
         SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
         _pageLoadCts?.Cancel();
         _pageLoadCts?.Dispose();
+        _detailTimer.Stop();
         _document?.Dispose();
     }
 
@@ -180,12 +182,14 @@ public partial class MainWindow : Window
 
     private async Task ShowCurrentPageAsync()
     {
+        _detailTimer.Stop();
+        _detailRefreshPending = false;
         if (_document is null || _document.PageCount == 0)
         {
             _currentPage = null;
             ViewerImage.Source = null;
             EmptyText.Visibility = Visibility.Visible;
-            PageText.Text = "-";
+            PageNavigation.Visibility = Visibility.Collapsed;
             ZoomText.Text = "-";
             return;
         }
@@ -205,8 +209,14 @@ public partial class MainWindow : Window
             }
 
             _currentPage = page;
+            _displayedPageToken = token;
+            _detail = null;
             ViewerImage.Source = page.Bitmap;
-            PageText.Text = $"{_pageIndex + 1} / {_document.PageCount}";
+            var pageCount = _document.PageCount;
+            PageText.Text = $"{_pageIndex + 1} / {pageCount}";
+            PreviousPageButton.IsEnabled = _pageIndex > 0;
+            NextPageButton.IsEnabled = _pageIndex + 1 < pageCount;
+            PageNavigation.Visibility = pageCount > 1 ? Visibility.Visible : Visibility.Collapsed;
             ApplyZoom();
             UpdatePanCursor();
             SetStatus($"{_currentFile?.Mode}: {_currentFile?.OriginalPath}");
@@ -220,15 +230,20 @@ public partial class MainWindow : Window
     {
         _folderTiffs.Clear();
         var directory = Path.GetDirectoryName(path);
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
         {
-            return;
+            _folderTiffs.AddRange(Directory.EnumerateFiles(directory)
+                .Where(DataClasysFileService.IsTiffExtension)
+                .OrderBy(item => item, StringComparer.CurrentCultureIgnoreCase));
         }
 
-        _folderTiffs.AddRange(Directory.EnumerateFiles(directory)
-            .Where(DataClasysFileService.IsTiffExtension)
-            .OrderBy(item => item, StringComparer.CurrentCultureIgnoreCase));
+        var index = GetCurrentFileIndex();
+        PreviousFileButton.IsEnabled = index > 0;
+        NextFileButton.IsEnabled = index >= 0 && index < _folderTiffs.Count - 1;
     }
+
+    private int GetCurrentFileIndex() => _folderTiffs.FindIndex(item =>
+        string.Equals(Path.GetFullPath(item), _currentFile?.OriginalPath, StringComparison.OrdinalIgnoreCase));
 
     private async void PreviousFile_Click(object sender, RoutedEventArgs e)
     {
@@ -242,13 +257,7 @@ public partial class MainWindow : Window
 
     private async Task OpenSiblingFileAsync(int delta)
     {
-        if (_currentFile is null || _folderTiffs.Count == 0)
-        {
-            return;
-        }
-
-        var index = _folderTiffs.FindIndex(item =>
-            string.Equals(Path.GetFullPath(item), _currentFile.OriginalPath, StringComparison.OrdinalIgnoreCase));
+        var index = GetCurrentFileIndex();
         if (index < 0)
         {
             return;
@@ -300,26 +309,8 @@ public partial class MainWindow : Window
         SetCustomZoom(ClampZoom(_zoom * 1.25));
     }
 
-    private void ActualSize_Click(object sender, RoutedEventArgs e)
-    {
-        SetCustomZoom(1.0);
-    }
-
     private void Fit_Click(object sender, RoutedEventArgs e)
     {
-        _fitToWindow = true;
-        ApplyZoom();
-        ResetScrollToCenter();
-    }
-
-    private void FitToggle_Click(object sender, RoutedEventArgs e)
-    {
-        if (_fitToWindow)
-        {
-            SetCustomZoom(1.0);
-            return;
-        }
-
         _fitToWindow = true;
         ApplyZoom();
         ResetScrollToCenter();
@@ -381,6 +372,15 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
+    private void ImageScrollViewer_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle && e.ClickCount == 2 && ViewerImage.Source is not null)
+        {
+            Fit_Click(sender, e);
+            e.Handled = true;
+        }
+    }
+
     private void ImageScrollViewer_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         ImageScrollViewer.UpdateLayout();
@@ -434,24 +434,15 @@ public partial class MainWindow : Window
 
     private void ImageScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_fitToWindow)
-        {
-            QueueFitToWindowRefresh();
-        }
-        else if (_zoom < ClampZoom(_zoom))
-        {
-            _zoom = ClampZoom(_zoom);
-            ApplyZoom();
-        }
+        QueueLayoutRefresh();
     }
 
     private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_fitToWindow)
-        {
-            QueueFitToWindowRefresh();
-        }
+        QueueLayoutRefresh();
     }
+
+    private void Window_DpiChanged(object sender, DpiChangedEventArgs e) => QueueLayoutRefresh();
 
     private async void Window_KeyDown(object sender, KeyEventArgs e)
     {
@@ -489,9 +480,7 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 break;
             case Key.F:
-                _fitToWindow = true;
-                ApplyZoom();
-                ResetScrollToCenter();
+                Fit_Click(sender, e);
                 e.Handled = true;
                 break;
             case Key.R:
@@ -524,27 +513,33 @@ public partial class MainWindow : Window
         }
 
         var oldZoom = _zoom;
-        if (oldZoom <= 0)
-        {
-            oldZoom = 1.0;
-        }
-
-        var normalizedX = (ImageScrollViewer.HorizontalOffset + viewportPoint.X) / oldZoom;
-        var normalizedY = (ImageScrollViewer.VerticalOffset + viewportPoint.Y) / oldZoom;
+        var inset = GetImageInset();
+        var imageX = ImageScrollViewer.HorizontalOffset + viewportPoint.X - inset.X;
+        var imageY = ImageScrollViewer.VerticalOffset + viewportPoint.Y - inset.Y;
 
         _zoom = ClampZoom(newZoom);
         _fitToWindow = IsFitZoom(_zoom);
         ApplyZoom();
-        ImageScrollViewer.UpdateLayout();
-
         if (_fitToWindow)
         {
             ResetScrollToCenter();
         }
         else
         {
-            ScrollToClampedOffset((normalizedX * _zoom) - viewportPoint.X, (normalizedY * _zoom) - viewportPoint.Y);
+            inset = GetImageInset();
+            var ratio = _zoom / oldZoom;
+            ScrollToClampedOffset(
+                imageX * ratio + inset.X - viewportPoint.X,
+                imageY * ratio + inset.Y - viewportPoint.Y);
         }
+    }
+
+    private Point GetImageInset()
+    {
+        var rotated = _rotation is 90 or 270;
+        var width = rotated ? ViewerImage.ActualHeight : ViewerImage.ActualWidth;
+        var height = rotated ? ViewerImage.ActualWidth : ViewerImage.ActualHeight;
+        return new Point((ImageHost.ActualWidth - width) / 2, (ImageHost.ActualHeight - height) / 2);
     }
 
     private void ApplyZoom()
@@ -563,47 +558,43 @@ public partial class MainWindow : Window
         UpdateImageHostSize();
         ImageScrollViewer.UpdateLayout();
         ZoomText.Text = $"{_zoom:P0}";
+        UpdateImageScalingMode();
         UpdatePanCursor();
+        QueueDetailRefresh();
     }
 
-    private void RefreshFitZoom()
+    private void QueueLayoutRefresh()
     {
-        if (_currentPage is not null)
-        {
-            _fitZoom = CalculateFitZoom(_currentPage);
-        }
-    }
-
-    private void QueueFitToWindowRefresh()
-    {
-        if (_fitRefreshQueued || _currentPage is null)
+        if (_layoutRefreshQueued || _currentPage is null)
         {
             return;
         }
 
-        _fitRefreshQueued = true;
+        _layoutRefreshQueued = true;
         Dispatcher.BeginInvoke(() =>
         {
-            _fitRefreshQueued = false;
-            if (!_fitToWindow || _currentPage is null)
+            _layoutRefreshQueued = false;
+            if (_currentPage is null)
             {
                 return;
             }
 
             ApplyZoom();
-            ResetScrollToCenter();
+            if (_fitToWindow)
+            {
+                ResetScrollToCenter();
+            }
         }, DispatcherPriority.Loaded);
     }
 
     private double ClampZoom(double value)
     {
-        var minimumZoom = Math.Max(0.05, Math.Min(_fitZoom, 1.0));
-        return Math.Clamp(value, minimumZoom, 8.0);
+        return Math.Clamp(value, _fitZoom, 8.0);
     }
 
     private bool IsFitZoom(double zoom)
     {
-        return Math.Abs(zoom - _fitZoom) <= 0.0001;
+        return zoom <= _fitZoom;
     }
 
     private void UpdateImageHostSize()
@@ -615,10 +606,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        var width = _currentPage.OriginalPixelWidth;
-        var height = _currentPage.OriginalPixelHeight;
-        ViewerImage.Width = width * _zoom * _currentPage.PreviewScaleX;
-        ViewerImage.Height = height * _zoom * _currentPage.PreviewScaleY;
+        var size = GetActualSizeInDips(_currentPage);
+        ViewerImage.Width = size.Width * _zoom;
+        ViewerImage.Height = size.Height * _zoom;
+        var width = ViewerImage.Width;
+        var height = ViewerImage.Height;
         if (_rotation is 90 or 270)
         {
             (width, height) = (height, width);
@@ -626,35 +618,31 @@ public partial class MainWindow : Window
 
         var viewportWidth = Math.Max(1, ImageScrollViewer.ViewportWidth);
         var viewportHeight = Math.Max(1, ImageScrollViewer.ViewportHeight);
-        ImageHost.Width = Math.Max(viewportWidth, width * _zoom * _currentPage.PreviewScaleX);
-        ImageHost.Height = Math.Max(viewportHeight, height * _zoom * _currentPage.PreviewScaleY);
+        ImageHost.Width = Math.Max(viewportWidth, width);
+        ImageHost.Height = Math.Max(viewportHeight, height);
+    }
+
+    private Size GetActualSizeInDips(TiffPage page)
+    {
+        var dpi = VisualTreeHelper.GetDpi(ViewerImage);
+        return _rotation is 90 or 270
+            ? new Size(page.OriginalPixelWidth / dpi.DpiScaleY, page.OriginalPixelHeight / dpi.DpiScaleX)
+            : new Size(page.OriginalPixelWidth / dpi.DpiScaleX, page.OriginalPixelHeight / dpi.DpiScaleY);
     }
 
     private double CalculateFitZoom(TiffPage page)
     {
         var viewportWidth = Math.Max(1, ImageScrollViewer.ViewportWidth - 24);
         var viewportHeight = Math.Max(1, ImageScrollViewer.ViewportHeight - 24);
-        var width = page.OriginalPixelWidth;
-        var height = page.OriginalPixelHeight;
-        var previewScaleX = page.PreviewScaleX;
-        var previewScaleY = page.PreviewScaleY;
+        var size = GetActualSizeInDips(page);
+        var width = size.Width;
+        var height = size.Height;
         if (_rotation is 90 or 270)
         {
             (width, height) = (height, width);
-            (previewScaleX, previewScaleY) = (previewScaleY, previewScaleX);
         }
 
-        if (width <= 0 || height <= 0)
-        {
-            return 1.0;
-        }
-
-        var displayedWidthAtOneHundredPercent = width * previewScaleX;
-        var displayedHeightAtOneHundredPercent = height * previewScaleY;
-        return Math.Clamp(
-            Math.Min(viewportWidth / displayedWidthAtOneHundredPercent, viewportHeight / displayedHeightAtOneHundredPercent),
-            0.05,
-            1.0);
+        return Math.Min(1.0, Math.Min(viewportWidth / width, viewportHeight / height));
     }
 
     private void SetStatus(string message)
@@ -669,7 +657,7 @@ public partial class MainWindow : Window
             return false;
         }
 
-        return _zoom > _fitZoom * 1.01;
+        return ImageScrollViewer.ScrollableWidth > 0 || ImageScrollViewer.ScrollableHeight > 0;
     }
 
     private void UpdatePanCursor()
@@ -694,6 +682,13 @@ public partial class MainWindow : Window
 
     private void ScrollToClampedOffset(double horizontalOffset, double verticalOffset)
     {
+        if (_zoom == 1.0)
+        {
+            var dpi = VisualTreeHelper.GetDpi(ImageScrollViewer);
+            horizontalOffset = Math.Round(horizontalOffset * dpi.DpiScaleX) / dpi.DpiScaleX;
+            verticalOffset = Math.Round(verticalOffset * dpi.DpiScaleY) / dpi.DpiScaleY;
+        }
+
         ImageScrollViewer.ScrollToHorizontalOffset(Math.Clamp(horizontalOffset, 0, ImageScrollViewer.ScrollableWidth));
         ImageScrollViewer.ScrollToVerticalOffset(Math.Clamp(verticalOffset, 0, ImageScrollViewer.ScrollableHeight));
     }
@@ -763,6 +758,9 @@ public partial class MainWindow : Window
             SetBrush("ToolbarButtonBrush", "#F8FBFF");
             SetBrush("ToolbarButtonPrimaryBrush", "#DCEEFF");
             SetBrush("ToolbarButtonBorderBrush", "#8CAFD1");
+            SetBrush("ButtonHoverBrush", "#E8F3FD");
+            SetBrush("ButtonPressedBrush", "#D1E7F9");
+            SetBrush("ButtonDisabledBrush", "#ECF1F6");
             SetBrush("TextBrush", "#24394A");
             SetBrush("MutedTextBrush", "#64788A");
             SetBrush("SeparatorBrush", "#CCD8E3");
@@ -776,6 +774,9 @@ public partial class MainWindow : Window
             SetBrush("ToolbarButtonBrush", "#303943");
             SetBrush("ToolbarButtonPrimaryBrush", "#304A63");
             SetBrush("ToolbarButtonBorderBrush", "#5D7488");
+            SetBrush("ButtonHoverBrush", "#3B4856");
+            SetBrush("ButtonPressedBrush", "#475A6E");
+            SetBrush("ButtonDisabledBrush", "#2B323B");
             SetBrush("TextBrush", "#E8EEF4");
             SetBrush("MutedTextBrush", "#A9B8C5");
             SetBrush("SeparatorBrush", "#53616D");
