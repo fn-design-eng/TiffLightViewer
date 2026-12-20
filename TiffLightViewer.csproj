@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <AssemblyName>TiffLightViewer</AssemblyName>
-    <Version>1.0.1-dev.7</Version>
+    <Version>1.0.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <RootNamespace>TiffLightViewer</RootNamespace>
     <ApplicationIcon>Assets\app-icon.ico</ApplicationIcon>

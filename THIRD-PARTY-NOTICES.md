@@ -14,7 +14,3 @@ in the archive.
   The setup script retrieves the required files directly from NuGet.org.
   These files include [ImageMagick](https://imagemagick.org/license/) and
   native components with their own licenses.
-- [DataClasys](https://www.dataclasys.co.jp/) is an independent product.
-  The application may invoke an existing DataClasys installation to decrypt a
-  local working copy using the user's DataClasys permissions. No DataClasys
-  software is included.
