@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Media.Imaging;
-using ImageMagick;
 
 namespace TiffLightViewer;
 
@@ -158,18 +157,10 @@ public sealed class DataClasysFileService : IDisposable
 
         try
         {
-            using var images = new MagickImageCollection(path);
-            return images.Count > 0;
+            return MagickTiffDecoder.ReadPageCount(path) > 0;
         }
-        catch (MagickException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            || MagickTiffDecoder.IsDependencyFailure(ex))
         {
             return false;
         }

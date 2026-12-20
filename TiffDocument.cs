@@ -2,7 +2,6 @@ using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using ImageMagick;
 
 namespace TiffLightViewer;
 
@@ -28,8 +27,16 @@ public sealed class TiffDocument : IDisposable
         {
             try
             {
-                PageCount = ReadMagickPageCount(path);
+                PageCount = MagickTiffDecoder.ReadPageCount(path);
                 _backend = TiffDecoderBackend.Magick;
+            }
+            catch (Exception ex) when ((wpfException is NotSupportedException or FileFormatException)
+                && MagickTiffDecoder.IsDependencyFailure(ex)
+                && DataClasysFileService.LooksLikePlainTiff(path))
+            {
+                throw new InvalidOperationException(
+                    "このTIFFの表示には追加デコーダーが必要です。付属の Install-TiffDecoder.ps1 を実行してください。",
+                    ex);
             }
             catch (Exception magickException)
             {
@@ -62,7 +69,7 @@ public sealed class TiffDocument : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             var page = _backend == TiffDecoderBackend.Magick
-                ? LoadMagickPage(pageIndex)
+                ? MagickTiffDecoder.LoadPreview(_path, pageIndex)
                 : LoadWpfPage(pageIndex);
             cancellationToken.ThrowIfCancellationRequested();
             lock (_cacheLock)
@@ -85,18 +92,7 @@ public sealed class TiffDocument : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (_backend == TiffDecoderBackend.Magick)
             {
-                using var images = ReadMagickPage(pageIndex);
-                using var image = images[0];
-                image.ResetPage();
-                image.Crop(new MagickGeometry(region.X, region.Y, (uint)region.Width, (uint)region.Height));
-                image.ResetPage();
-                if (scale < 1)
-                {
-                    ResizeMagickImage(image, scale);
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                return CreateMagickBitmap(image);
+                return MagickTiffDecoder.LoadDetail(_path, pageIndex, region, scale, cancellationToken);
             }
 
             using var stream = OpenRead(_path);
@@ -126,7 +122,7 @@ public sealed class TiffDocument : IDisposable
         }
     }
 
-    private static FileStream OpenRead(string path) =>
+    internal static FileStream OpenRead(string path) =>
         File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
     private static int ReadWpfPageCount(string path)
@@ -134,14 +130,6 @@ public sealed class TiffDocument : IDisposable
         using var stream = OpenRead(path);
         var decoder = new TiffBitmapDecoder(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
         return decoder.Frames.Count;
-    }
-
-    private static int ReadMagickPageCount(string path)
-    {
-        using var images = new MagickImageCollection();
-        using var stream = OpenRead(path);
-        images.Ping(stream);
-        return images.Count;
     }
 
     private static TiffBitmapDecoder CreateWpfDecoder(Stream stream) =>
@@ -155,44 +143,15 @@ public sealed class TiffDocument : IDisposable
         var originalWidth = frame.PixelWidth;
         var originalHeight = frame.PixelHeight;
         var scale = GetPreviewScale(originalWidth, originalHeight);
-        var source = scale < 1 ? ScaleWpfBitmap(frame, scale) : frame;
-        source.Freeze();
-        return new TiffPage(source, originalWidth, originalHeight);
-    }
-
-    private TiffPage LoadMagickPage(int pageIndex)
-    {
-        using var images = ReadMagickPage(pageIndex);
-        using var image = images[0];
-        var originalWidth = (int)Math.Min(int.MaxValue, image.Width);
-        var originalHeight = (int)Math.Min(int.MaxValue, image.Height);
-        var scale = GetPreviewScale(originalWidth, originalHeight);
         if (scale < 1)
         {
-            ResizeMagickImage(image, scale);
+            // Materialize the preview before the detail layer uses it on the UI dispatcher.
+            var preview = CacheWpfBitmap(ScaleWpfBitmap(frame, scale));
+            return new TiffPage(preview, originalWidth, originalHeight);
         }
 
-        return new TiffPage(CreateMagickBitmap(image), originalWidth, originalHeight);
-    }
-
-    private MagickImageCollection ReadMagickPage(int pageIndex)
-    {
-        using var stream = OpenRead(_path);
-        return new(stream, new MagickReadSettings { FrameIndex = (uint)pageIndex, FrameCount = 1 });
-    }
-
-    private static BitmapSource CreateMagickBitmap(IMagickImage<byte> image)
-    {
-        var bytes = image.ToByteArray(MagickFormat.Png);
-        using var stream = new MemoryStream(bytes);
-        var bitmap = new BitmapImage();
-        bitmap.BeginInit();
-        bitmap.CacheOption = BitmapCacheOption.OnLoad;
-        bitmap.StreamSource = stream;
-        bitmap.EndInit();
-        bitmap.Freeze();
-
-        return bitmap;
+        frame.Freeze();
+        return new TiffPage(frame, originalWidth, originalHeight);
     }
 
     private static BitmapSource CacheWpfBitmap(BitmapSource source)
@@ -202,20 +161,13 @@ public sealed class TiffDocument : IDisposable
         return bitmap;
     }
 
-    private static double GetPreviewScale(int width, int height) =>
+    internal static double GetPreviewScale(int width, int height) =>
         Math.Min(1, Math.Sqrt(MaxPreviewPixels / (double)((long)width * height)));
 
     private static BitmapSource ScaleWpfBitmap(BitmapSource source, double scale) =>
         new TransformedBitmap(source, new ScaleTransform(
             Math.Max(scale, 1.0 / source.PixelWidth),
             Math.Max(scale, 1.0 / source.PixelHeight)));
-
-    private static void ResizeMagickImage(IMagickImage<byte> image, double scale)
-    {
-        var width = Math.Max(1, (uint)Math.Round(image.Width * scale));
-        var height = Math.Max(1, (uint)Math.Round(image.Height * scale));
-        image.Resize(new MagickGeometry(width, height) { IgnoreAspectRatio = true });
-    }
 
     private void PreloadNeighbors(int centerPageIndex, CancellationToken cancellationToken)
     {
@@ -242,7 +194,7 @@ public sealed class TiffDocument : IDisposable
             try
             {
                 var page = _backend == TiffDecoderBackend.Magick
-                    ? LoadMagickPage(pageIndex)
+                    ? MagickTiffDecoder.LoadPreview(_path, pageIndex)
                     : LoadWpfPage(pageIndex);
                 lock (_cacheLock)
                 {

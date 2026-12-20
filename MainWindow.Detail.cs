@@ -5,7 +5,6 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using ImageMagick;
 
 namespace TiffLightViewer;
 
@@ -24,6 +23,7 @@ public partial class MainWindow
     private void ImageScrollViewer_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         UpdatePanCursor();
+        UpdateImageScalingMode();
         QueueDetailRefresh();
     }
 
@@ -31,7 +31,7 @@ public partial class MainWindow
     {
         _detailTimer.Stop();
         if (_currentPage is not null && !_displayedPageToken.IsCancellationRequested &&
-            _zoom > _currentPage.PreviewScale)
+            NeedsDetail(_currentPage))
         {
             _detailTimer.Start();
         }
@@ -78,9 +78,10 @@ public partial class MainWindow
         {
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
-            or FileFormatException or MagickException or COMException or ArgumentException or InvalidOperationException)
+            or FileFormatException or COMException or ArgumentException or InvalidOperationException
+            || MagickTiffDecoder.IsDependencyFailure(ex))
         {
-            if (!token.IsCancellationRequested && _zoom > page.PreviewScale)
+            if (!token.IsCancellationRequested && NeedsDetail(page))
             {
                 SetStatus("詳細画像を読み込めなかったため、プレビューを表示しています。");
             }
@@ -98,7 +99,7 @@ public partial class MainWindow
 
     private Rect? GetVisibleRegion(TiffPage page)
     {
-        if (_zoom <= page.PreviewScale || ViewerImage.ActualWidth <= 0 || ViewerImage.ActualHeight <= 0)
+        if (!NeedsDetail(page) || ViewerImage.ActualWidth <= 0 || ViewerImage.ActualHeight <= 0)
         {
             return null;
         }
@@ -111,6 +112,8 @@ public partial class MainWindow
         visible.Intersect(new Rect(0, 0, page.OriginalPixelWidth, page.OriginalPixelHeight));
         return visible.IsEmpty || visible.Width <= 0 || visible.Height <= 0 ? null : visible;
     }
+
+    private bool NeedsDetail(TiffPage page) => page.PreviewScale < 1 && _zoom > page.PreviewScale;
 
     private static Rect ClampRegion(TiffPage page, Rect visible, double margin)
     {
@@ -128,11 +131,8 @@ public partial class MainWindow
         var drawing = new DrawingGroup();
         using (var context = drawing.Open())
         {
-            // Leave the detail area clear so transparent TIFFs are not blended with their preview.
-            context.PushClip(new CombinedGeometry(GeometryCombineMode.Exclude,
-                new RectangleGeometry(pageBounds), new RectangleGeometry(region)));
-            context.DrawImage(page.Bitmap, pageBounds);
-            context.Pop();
+            // Preserve the page coordinate space without drawing the preview beside the crop.
+            context.DrawRectangle(Brushes.Transparent, null, pageBounds);
             context.DrawImage(bitmap, region);
         }
 
@@ -148,11 +148,21 @@ public partial class MainWindow
             return;
         }
 
-        var needsDetail = _zoom > page.PreviewScale;
-        ViewerImage.Source = needsDetail && _detail is { } detail ? detail.Image : page.Bitmap;
-        var isNativeScale = _zoom >= 1 && (page.PreviewScale == 1 || _detail?.Scale == 1);
-        RenderOptions.SetBitmapScalingMode(ViewerImage,
-            isNativeScale ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+        // A partial detail image would show a seam while the viewport moves past it.
+        var detail = _detail is { } candidate && GetVisibleRegion(page) is { } visible
+            && candidate.Region.Contains(visible) ? candidate : null;
+        ImageSource source = detail is null ? page.Bitmap : detail.Image;
+        if (ViewerImage.Source != source)
+        {
+            ViewerImage.Source = source;
+        }
+
+        var isNativeScale = _zoom >= 1 && (page.PreviewScale == 1 || detail?.Scale == 1);
+        var mode = isNativeScale ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality;
+        if (RenderOptions.GetBitmapScalingMode(ViewerImage) != mode)
+        {
+            RenderOptions.SetBitmapScalingMode(ViewerImage, mode);
+        }
     }
 
     private sealed record PageDetail(Rect Region, double Scale, DrawingImage Image)
