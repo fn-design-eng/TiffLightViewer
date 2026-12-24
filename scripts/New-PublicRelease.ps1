@@ -1,4 +1,7 @@
 #Requires -Version 7.0
+[CmdletBinding()]
+param([switch]$ReplaceExisting)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
@@ -80,7 +83,12 @@ try {
         throw 'Unexpected application product version.'
     }
     $zip = Join-Path $dist "TiffLightViewer-v$version-win-x64.zip"
-    Compress-Archive -LiteralPath $archive -DestinationPath $zip -Force
+    $candidate = Join-Path $stage (Split-Path -Leaf $zip)
+    Compress-Archive -LiteralPath $archive -DestinationPath $candidate
+    $checker = Join-Path $PSScriptRoot 'check_release.py'
+    & python -B -E $checker --zip-only --zip $candidate | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Release privacy check failed.' }
+    [IO.File]::Move($candidate, $zip, $ReplaceExisting.IsPresent)
     Write-Output $zip
 }
 finally {

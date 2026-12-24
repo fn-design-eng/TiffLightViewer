@@ -64,6 +64,25 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-TiffDeco
 
 上書き更新のため、ZIP内のフォルダ名 `TiffLightViewer` と実行ファイル名 `TiffLightViewer.exe` はバージョンが変わっても固定です。
 
+### 公開前の検査
+
+作成側ではPowerShell 7、Git、Python 3.11以降と、リポジトリ外の `%LOCALAPPDATA%\TiffLightViewer\release-privacy.json` を使います。設定には承認済みの匿名メール、照合語、旧SHA一覧、確認済みの.NET第三者告知のSHA-256を保管します。設定や検査に問題がある場合、ZIPの作成を中止します。同じ版のZIPを意図的に置き換える場合だけ `-ReplaceExisting` を指定してください。
+
+リポジトリ直下で、作業段階に応じて次のコマンドを実行します。公開前の例では、タグ名、ZIP、Release説明文を実際の公開対象に合わせてください。
+
+```powershell
+# コミット・タグ作成前
+python -B -E .\scripts\check_release.py --identity-only
+
+# push前
+python -B -E .\scripts\check_release.py --ref refs/heads/main
+
+# Release公開前
+python -B -E .\scripts\check_release.py --ref refs/heads/main --ref refs/tags/v1.0.1 --zip .\dist\TiffLightViewer-v1.0.1-win-x64.zip --notes ..\release-notes.md
+```
+
+`--ref` は公開するブランチやタグごとに指定します。省略時はローカルの全ブランチ・タグとHEADを検査します。終了コードが0のときだけ次へ進み、公開直前にZIPのSHA-256を検査結果と照合します。画像の写り込みは目視で確認してください。検査後に公開内容を変更した場合は再検査します。
+
 ## ローカル利用向けの発行
 
 次の出力には外部ライブラリが同梱されます。公開ZIPの代わりには使用しないでください。
